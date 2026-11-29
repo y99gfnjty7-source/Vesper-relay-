@@ -1,0 +1,145 @@
+'use strict';
+/**
+ * Vesper global relay.
+ *
+ * Lets Vesper users recognise each other on servers that do not run anything of ours.
+ * Each client announces itself; the service groups clients by the server they are on and
+ * hands each one the others in its group.
+ *
+ * What it stores, in memory only, for 90 seconds after the last announce:
+ *   uuid            the player's Minecraft UUID, proven via Mojang, never taken on trust
+ *   serverHash      SHA-256 of the lowercased server address, never the address itself
+ *   cosmetics       the short cosmetic string the player chose
+ * Nothing is written to disk. There is no log of who played where.
+ *
+ * Node 18+, no dependencies. Run: node server.js
+ */
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+
+const PORT = Number(process.env.PORT || 8080);
+const TTL_MS = 90_000;           // an entry disappears this long after its last announce
+const SWEEP_MS = 30_000;
+const MAX_COSMETIC = 64;
+const MAX_PER_SERVER = 400;
+const MAX_ENTRIES = 50_000;      // hard ceiling for the whole service
+const RATE_PER_MIN = 20;         // announces per uuid per minute
+
+/** uuid -> {serverHash, cosmetics, seen} */
+const players = new Map();
+/** uuid -> {count, windowStart} */
+const rate = new Map();
+
+const now = () => Date.now();
+
+function sweep() {
+  const cutoff = now() - TTL_MS;
+  for (const [uuid, e] of players) if (e.seen < cutoff) players.delete(uuid);
+  const rcut = now() - 60_000;
+  for (const [uuid, r] of rate) if (r.windowStart < rcut) rate.delete(uuid);
+}
+setInterval(sweep, SWEEP_MS).unref();
+
+function rateLimited(uuid) {
+  const r = rate.get(uuid);
+  if (!r || now() - r.windowStart > 60_000) {
+    rate.set(uuid, { count: 1, windowStart: now() });
+    return false;
+  }
+  r.count += 1;
+  return r.count > RATE_PER_MIN;
+}
+
+/**
+ * Proves the caller owns the UUID, the same way a Minecraft server does: the client has
+ * already called Mojang's joinServer with this serverId, so hasJoined returns its profile.
+ * Without this anyone could claim any UUID.
+ */
+function verifyWithMojang(username, serverId) {
+  return new Promise(resolve => {
+    const url = 'https://sessionserver.mojang.com/session/minecraft/hasJoined'
+      + '?username=' + encodeURIComponent(username)
+      + '&serverId=' + encodeURIComponent(serverId);
+    const req = https.get(url, { timeout: 5000 }, res => {
+      if (res.statusCode !== 200) { res.resume(); return resolve(null); }
+      let body = '';
+      res.on('data', c => body += c);
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(body);
+          resolve(j && j.id ? String(j.id).replace(/-/g, '').toLowerCase() : null);
+        } catch { resolve(null); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+  });
+}
+
+function readJson(req, limit = 4096) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', c => {
+      body += c;
+      if (body.length > limit) { req.destroy(); reject(new Error('too large')); }
+    });
+    req.on('end', () => { try { resolve(JSON.parse(body)); } catch (e) { reject(e); } });
+    req.on('error', reject);
+  });
+}
+
+const send = (res, code, obj) => {
+  const b = Buffer.from(JSON.stringify(obj));
+  res.writeHead(code, { 'content-type': 'application/json', 'content-length': b.length });
+  res.end(b);
+};
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+
+  if (req.method === 'GET' && url.pathname === '/health') {
+    return send(res, 200, { ok: true, tracked: players.size });
+  }
+
+  // ---- announce: "I am this player, on this server, wearing this"
+  if (req.method === 'POST' && url.pathname === '/v1/announce') {
+    let body;
+    try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
+
+    const { username, serverId, serverHash } = body || {};
+    const cosmetics = String(body?.cosmetics ?? '').slice(0, MAX_COSMETIC);
+    if (typeof username !== 'string' || typeof serverId !== 'string' || typeof serverHash !== 'string'
+        || !/^[0-9a-f]{64}$/.test(serverHash)) {
+      return send(res, 400, { error: 'bad request' });
+    }
+    if (players.size >= MAX_ENTRIES) return send(res, 503, { error: 'full' });
+
+    const uuid = await verifyWithMojang(username, serverId);
+    if (!uuid) return send(res, 401, { error: 'not verified' });
+    if (rateLimited(uuid)) return send(res, 429, { error: 'slow down' });
+
+    players.set(uuid, { serverHash, cosmetics, seen: now() });
+
+    const out = [];
+    for (const [id, e] of players) {
+      if (e.serverHash !== serverHash || id === uuid) continue;
+      out.push({ uuid: id, cosmetics: e.cosmetics });
+      if (out.length >= MAX_PER_SERVER) break;
+    }
+    return send(res, 200, { ttl: TTL_MS / 1000, players: out });
+  }
+
+  // ---- forget me
+  if (req.method === 'POST' && url.pathname === '/v1/leave') {
+    let body;
+    try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
+    const uuid = String(body?.uuid ?? '').replace(/-/g, '').toLowerCase();
+    if (/^[0-9a-f]{32}$/.test(uuid)) players.delete(uuid);
+    return send(res, 200, { ok: true });
+  }
+
+  send(res, 404, { error: 'not found' });
+});
+
+server.listen(PORT, () => console.log('vesper relay listening on ' + PORT));
