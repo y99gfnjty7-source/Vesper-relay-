@@ -181,7 +181,7 @@ const server = http.createServer(async (req, res) => {
 
   // ---- what there is to own, so prices can change without a new jar
   if (req.method === 'GET' && url.pathname === '/v1/catalogue') {
-    return send(res, 200, { items: catalogue.ITEMS });
+    return send(res, 200, { items: catalogue.ITEMS, bundles: catalogue.BUNDLES });
   }
 
   // ---- spend coins
@@ -191,6 +191,16 @@ const server = http.createServer(async (req, res) => {
     const uuid = await verified(body);
     if (!uuid) return send(res, 401, { error: 'not verified' });
     const result = await coins.buy(uuid, String(body.itemId || ''));
+    return send(res, result.ok ? 200 : 400, { ...result, owned: await coins.owned(uuid) });
+  }
+
+  // ---- buy a bundle
+  if (req.method === 'POST' && url.pathname === '/v1/shop/bundle') {
+    let body;
+    try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
+    const uuid = await verified(body);
+    if (!uuid) return send(res, 401, { error: 'not verified' });
+    const result = await coins.buyBundle(uuid, String(body.bundleId || ''));
     return send(res, result.ok ? 200 : 400, { ...result, owned: await coins.owned(uuid) });
   }
 

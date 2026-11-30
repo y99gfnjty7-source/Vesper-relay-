@@ -164,6 +164,62 @@ async function buy(uuid, itemId) {
   }
 }
 
+/**
+ * Buys a bundle. Same rules as a single item: the price and the balance are read on the
+ * server inside the transaction. Items you already own are skipped rather than charged twice,
+ * and a bundle that would give you nothing is refused before any coins move.
+ */
+async function buyBundle(uuid, bundleId) {
+  if (!pool) return { ok: false, reason: 'coins are off' };
+  const bundle = cat.BUNDLE_BY_ID.get(bundleId);
+  if (!bundle) return { ok: false, reason: 'no such bundle' };
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const have = new Set((await client.query('SELECT item_id FROM owned WHERE uuid = $1', [uuid]))
+      .rows.map(r => r.item_id).concat(cat.FREE));
+
+    let give;
+    if (bundle.random) {
+      const left = cat.GIFTABLE.filter(id => !have.has(id));
+      give = [];
+      for (let i = 0; i < bundle.random && left.length; i++) {
+        give.push(left.splice(Math.floor(Math.random() * left.length), 1)[0]);
+      }
+    } else {
+      give = bundle.contents.filter(id => !have.has(id));
+    }
+    if (!give.length) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'you already own everything in it' };
+    }
+
+    const { rows } = await client.query(
+      'SELECT play_seconds, spent FROM wallets WHERE uuid = $1 FOR UPDATE', [uuid]);
+    const secs = rows.length ? Number(rows[0].play_seconds) : 0;
+    const spent = rows.length ? Number(rows[0].spent) : 0;
+    const balance = earnedFrom(secs) - spent;
+    if (balance < bundle.price) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'not enough coins', coins: balance, price: bundle.price };
+    }
+
+    await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [uuid, bundle.price]);
+    for (const id of give) {
+      await client.query('INSERT INTO owned (uuid, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+        [uuid, id]);
+    }
+    await client.query('COMMIT');
+    return { ok: true, bundleId, got: give, coins: balance - bundle.price };
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (ignored) {}
+    return { ok: false, reason: 'failed' };
+  } finally {
+    client.release();
+  }
+}
+
 // ---------------- the December calendar ----------------
 
 /** Which day of the calendar it is, or 0 outside December. */
@@ -235,5 +291,5 @@ const status = () => state;
 
 module.exports = {
   init, award, read, status, COINS_PER_HOUR,
-  owned, grant, buy, claimDay, claimedDays, calendarDay,
+  owned, grant, buy, buyBundle, claimDay, claimedDays, calendarDay,
 };

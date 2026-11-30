@@ -26,6 +26,24 @@ const ITEMS = [
   { id: 'col_frost',     kind: 'colour', value: 'BFE4FF', name: 'Frost',     price: 200 },
 ];
 
+/**
+ * Bundles: several cosmetics for fewer coins than buying them one at a time, plus one that
+ * is a gamble. Everything here is paid for in coins earned by playing. There is no way to
+ * buy coins and no real money anywhere in this, by design.
+ */
+const BUNDLES = [
+  { id: 'bun_starter', name: 'Starter pack', price: 60,
+    contents: ['mark_dot', 'col_green'], note: 'Dot and Green, 20 off' },
+  { id: 'bun_winter',  name: 'Winter pack',  price: 250,
+    contents: ['col_frost', 'mark_star', 'mark_sparkle'], note: 'Frost, Star and Sparkle, 50 off' },
+  { id: 'bun_bold',    name: 'Bold pack',    price: 420,
+    contents: ['col_ember', 'mark_floret', 'mark_orb'], note: 'Ember, Floret and Orb, 80 off' },
+  { id: 'bun_mystery', name: 'Mystery bundle', price: 200, random: 3,
+    contents: [], note: 'Three you do not own yet, picked at random' },
+];
+
+const BUNDLE_BY_ID = new Map(BUNDLES.map(b => [b.id, b]));
+
 const BY_ID = new Map(ITEMS.map(i => [i.id, i]));
 
 /** Everyone starts with these, so a new player is never markless. */
@@ -34,4 +52,4 @@ const FREE = ITEMS.filter(i => i.price === 0).map(i => i.id);
 /** What a gift or bundle can contain: anything with a price. */
 const GIFTABLE = ITEMS.filter(i => i.price > 0).map(i => i.id);
 
-module.exports = { ITEMS, BY_ID, FREE, GIFTABLE };
+module.exports = { ITEMS, BY_ID, FREE, GIFTABLE, BUNDLES, BUNDLE_BY_ID };
