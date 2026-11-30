@@ -18,8 +18,36 @@ const SECONDS_PER_COIN = 3600 / COINS_PER_HOUR; // 360
 let pool = null;
 let state = 'off (no DATABASE_URL)';
 
+/**
+ * Describes the connection string without ever revealing the password, so a bad value can be
+ * diagnosed from /health instead of guessed at.
+ */
+function describe(raw) {
+  if (!raw) return 'empty';
+  const trimmed = raw.trim();
+  const notes = [];
+  if (trimmed !== raw) notes.push('had surrounding whitespace');
+  if (/\s/.test(trimmed)) notes.push('contains a space or newline inside it');
+  if (!/^postgres(ql)?:\/\//.test(trimmed)) {
+    notes.push('does not start with postgresql://');
+    return notes.join('; ');
+  }
+  try {
+    const u = new URL(trimmed);
+    notes.push('host=' + (u.hostname || '(none)'));
+    notes.push('port=' + (u.port || 'default'));
+    notes.push('db=' + (u.pathname.replace('/', '') || '(none)'));
+    notes.push('user=' + (u.username || '(none)'));
+    notes.push(u.password ? 'password present' : 'NO PASSWORD');
+  } catch (e) {
+    notes.push('is not a valid URL');
+  }
+  return notes.join('; ');
+}
+
 async function init() {
-  const url = process.env.DATABASE_URL;
+  const raw = process.env.DATABASE_URL;
+  const url = raw ? raw.trim() : raw;   // a stray newline from a copy-paste is survivable
   if (!url) return;
   let Pool;
   try {
@@ -61,7 +89,7 @@ async function init() {
     state = 'on';
   } catch (e) {
     pool = null;
-    state = 'off (' + e.code + ')';
+    state = 'off (' + (e.code || e.message) + ') [' + describe(raw) + ']';
   }
 }
 
