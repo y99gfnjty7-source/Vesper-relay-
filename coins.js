@@ -10,6 +10,8 @@
  * Needs DATABASE_URL. Without it the relay still works and coins are simply off, which is
  * what happens on a fresh deploy before a database is attached.
  */
+const cat = require('./catalogue');
+
 const COINS_PER_HOUR = 10;
 const SECONDS_PER_COIN = 3600 / COINS_PER_HOUR; // 360
 
@@ -37,7 +39,24 @@ async function init() {
       CREATE TABLE IF NOT EXISTS wallets (
         uuid         CHAR(32) PRIMARY KEY,
         play_seconds BIGINT      NOT NULL DEFAULT 0,
+        spent        BIGINT      NOT NULL DEFAULT 0,
         updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`);
+    await pool.query(`ALTER TABLE wallets ADD COLUMN IF NOT EXISTS spent BIGINT NOT NULL DEFAULT 0`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS owned (
+        uuid        CHAR(32)    NOT NULL,
+        item_id     TEXT        NOT NULL,
+        obtained_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (uuid, item_id)
+      )`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claims (
+        uuid       CHAR(32)    NOT NULL,
+        day        INT         NOT NULL,
+        item_id    TEXT        NOT NULL,
+        claimed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (uuid, day)
       )`);
     state = 'on';
   } catch (e) {
@@ -46,7 +65,7 @@ async function init() {
   }
 }
 
-const coinsFrom = seconds => Math.floor(Number(seconds) / SECONDS_PER_COIN);
+const earnedFrom = seconds => Math.floor(Number(seconds) / SECONDS_PER_COIN);
 
 /** Adds credited seconds and returns the balance. Never throws; coins must not break the relay. */
 async function award(uuid, seconds) {
@@ -59,26 +78,162 @@ async function award(uuid, seconds) {
        ON CONFLICT (uuid) DO UPDATE
             SET play_seconds = wallets.play_seconds + EXCLUDED.play_seconds,
                 updated_at   = now()
-         RETURNING play_seconds`,
+         RETURNING play_seconds, spent`,
       [uuid, add]);
     const secs = Number(rows[0].play_seconds);
-    return { coins: coinsFrom(secs), playSeconds: secs };
+    const spent = Number(rows[0].spent);
+    return { coins: earnedFrom(secs) - spent, playSeconds: secs, spent };
   } catch (e) {
-    return { coins: 0, playSeconds: 0 };
+    return { coins: 0, playSeconds: 0, spent: 0 };
   }
 }
 
 async function read(uuid) {
   if (!pool) return { coins: 0, playSeconds: 0 };
   try {
-    const { rows } = await pool.query('SELECT play_seconds FROM wallets WHERE uuid = $1', [uuid]);
+    const { rows } = await pool.query('SELECT play_seconds, spent FROM wallets WHERE uuid = $1', [uuid]);
     const secs = rows.length ? Number(rows[0].play_seconds) : 0;
-    return { coins: coinsFrom(secs), playSeconds: secs };
+    const spent = rows.length ? Number(rows[0].spent) : 0;
+    return { coins: earnedFrom(secs) - spent, playSeconds: secs, spent };
   } catch (e) {
-    return { coins: 0, playSeconds: 0 };
+    return { coins: 0, playSeconds: 0, spent: 0 };
+  }
+}
+
+// ---------------- owning things ----------------
+
+/** Item ids this player owns, including the free ones everybody starts with. */
+async function owned(uuid) {
+  if (!pool) return cat.FREE.slice();
+  try {
+    const { rows } = await pool.query('SELECT item_id FROM owned WHERE uuid = $1', [uuid]);
+    const out = new Set(cat.FREE);
+    for (const r of rows) out.add(r.item_id);
+    return [...out];
+  } catch (e) {
+    return cat.FREE.slice();
+  }
+}
+
+async function grant(uuid, itemId) {
+  if (!pool || !cat.BY_ID.has(itemId)) return false;
+  try {
+    await pool.query(
+      'INSERT INTO owned (uuid, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [uuid, itemId]);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Buys an item. The price and the balance are both read on the server inside one statement,
+ * so a client cannot talk its way into something it cannot afford by sending a price.
+ */
+async function buy(uuid, itemId) {
+  if (!pool) return { ok: false, reason: 'coins are off' };
+  const item = cat.BY_ID.get(itemId);
+  if (!item) return { ok: false, reason: 'no such item' };
+  if (item.price <= 0) return { ok: false, reason: 'already free' };
+
+  const have = await owned(uuid);
+  if (have.includes(itemId)) return { ok: false, reason: 'already owned' };
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT play_seconds, spent FROM wallets WHERE uuid = $1 FOR UPDATE', [uuid]);
+    const secs = rows.length ? Number(rows[0].play_seconds) : 0;
+    const spent = rows.length ? Number(rows[0].spent) : 0;
+    const balance = earnedFrom(secs) - spent;
+    if (balance < item.price) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'not enough coins', coins: balance, price: item.price };
+    }
+    await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [uuid, item.price]);
+    await client.query(
+      'INSERT INTO owned (uuid, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [uuid, itemId]);
+    await client.query('COMMIT');
+    return { ok: true, itemId, coins: balance - item.price };
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (ignored) {}
+    return { ok: false, reason: 'failed' };
+  } finally {
+    client.release();
+  }
+}
+
+// ---------------- the December calendar ----------------
+
+/** Which day of the calendar it is, or 0 outside December. */
+function calendarDay(now = new Date()) {
+  return now.getUTCMonth() === 11 ? now.getUTCDate() : 0;
+}
+
+/**
+ * Opens today's door. One per player per day, and the gift is chosen and recorded on the
+ * server, so re-sending the request cannot roll again.
+ */
+async function claimDay(uuid) {
+  if (!pool) return { ok: false, reason: 'coins are off' };
+  const day = calendarDay();
+  if (day === 0) return { ok: false, reason: 'the calendar runs through December' };
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const already = await client.query(
+      'SELECT item_id FROM claims WHERE uuid = $1 AND day = $2', [uuid, day]);
+    if (already.rows.length) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'already opened today', day, itemId: already.rows[0].item_id };
+    }
+
+    const have = new Set((await client.query('SELECT item_id FROM owned WHERE uuid = $1', [uuid]))
+      .rows.map(r => r.item_id).concat(cat.FREE));
+    const pool_ = cat.GIFTABLE.filter(id => !have.has(id));
+
+    let itemId = null;
+    let bonus = 0;
+    if (pool_.length) {
+      itemId = pool_[Math.floor(Math.random() * pool_.length)];
+      await client.query('INSERT INTO owned (uuid, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+        [uuid, itemId]);
+    } else {
+      // nothing left to give, so the door pays out instead
+      bonus = 25;
+      await client.query(`INSERT INTO wallets (uuid, play_seconds, spent)
+                               VALUES ($1, 0, $2)
+                          ON CONFLICT (uuid) DO UPDATE SET spent = wallets.spent - $3`,
+        [uuid, -bonus, bonus]);
+    }
+    await client.query('INSERT INTO claims (uuid, day, item_id) VALUES ($1, $2, $3)',
+      [uuid, day, itemId || ('coins_' + bonus)]);
+    await client.query('COMMIT');
+    return { ok: true, day, itemId, bonus };
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (ignored) {}
+    return { ok: false, reason: 'failed' };
+  } finally {
+    client.release();
+  }
+}
+
+/** Days already opened this December. */
+async function claimedDays(uuid) {
+  if (!pool) return [];
+  try {
+    const { rows } = await pool.query('SELECT day FROM claims WHERE uuid = $1 ORDER BY day', [uuid]);
+    return rows.map(r => r.day);
+  } catch (e) {
+    return [];
   }
 }
 
 const status = () => state;
 
-module.exports = { init, award, read, status, COINS_PER_HOUR };
+module.exports = {
+  init, award, read, status, COINS_PER_HOUR,
+  owned, grant, buy, claimDay, claimedDays, calendarDay,
+};

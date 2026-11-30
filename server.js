@@ -18,6 +18,7 @@ const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
 const coins = require('./coins');
+const catalogue = require('./catalogue');
 
 const PORT = Number(process.env.PORT || 8080);
 const TTL_MS = 90_000;           // an entry disappears this long after its last announce
@@ -97,6 +98,15 @@ const send = (res, code, obj) => {
   res.end(b);
 };
 
+/** The same proof announce uses: the caller must own the account it claims. */
+async function verified(body) {
+  const { username, serverId } = body || {};
+  if (typeof username !== 'string' || typeof serverId !== 'string') return null;
+  const uuid = await verifyWithMojang(username, serverId);
+  if (!uuid || rateLimited(uuid)) return null;
+  return uuid;
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
@@ -147,7 +157,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     const wallet = await coins.award(uuid, credited);
-    return send(res, 200, { ttl: TTL_MS / 1000, players: out, coins: wallet.coins, playSeconds: wallet.playSeconds });
+    const day = coins.calendarDay();
+    const opened = day ? await coins.claimedDays(uuid) : [];
+    return send(res, 200, {
+      ttl: TTL_MS / 1000,
+      players: out,
+      coins: wallet.coins,
+      playSeconds: wallet.playSeconds,
+      owned: await coins.owned(uuid),
+      day,
+      doorWaiting: day > 0 && !opened.includes(day),
+    });
   }
 
   // ---- forget me
@@ -157,6 +177,40 @@ const server = http.createServer(async (req, res) => {
     const uuid = String(body?.uuid ?? '').replace(/-/g, '').toLowerCase();
     if (/^[0-9a-f]{32}$/.test(uuid)) players.delete(uuid);
     return send(res, 200, { ok: true });
+  }
+
+  // ---- what there is to own, so prices can change without a new jar
+  if (req.method === 'GET' && url.pathname === '/v1/catalogue') {
+    return send(res, 200, { items: catalogue.ITEMS });
+  }
+
+  // ---- spend coins
+  if (req.method === 'POST' && url.pathname === '/v1/shop/buy') {
+    let body;
+    try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
+    const uuid = await verified(body);
+    if (!uuid) return send(res, 401, { error: 'not verified' });
+    const result = await coins.buy(uuid, String(body.itemId || ''));
+    return send(res, result.ok ? 200 : 400, { ...result, owned: await coins.owned(uuid) });
+  }
+
+  // ---- open today's door
+  if (req.method === 'POST' && url.pathname === '/v1/calendar/claim') {
+    let body;
+    try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
+    const uuid = await verified(body);
+    if (!uuid) return send(res, 401, { error: 'not verified' });
+    const result = await coins.claimDay(uuid);
+    const wallet = await coins.read(uuid);
+    return send(res, result.ok ? 200 : 400,
+      { ...result, coins: wallet.coins, owned: await coins.owned(uuid) });
+  }
+
+  // ---- which doors are already open
+  if (req.method === 'GET' && url.pathname === '/v1/calendar') {
+    const uuid = String(url.searchParams.get('uuid') || '').replace(/-/g, '').toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(uuid)) return send(res, 400, { error: 'bad uuid' });
+    return send(res, 200, { day: coins.calendarDay(), opened: await coins.claimedDays(uuid) });
   }
 
   send(res, 404, { error: 'not found' });
