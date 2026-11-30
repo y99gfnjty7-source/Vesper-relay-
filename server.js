@@ -17,6 +17,7 @@
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
+const coins = require('./coins');
 
 const PORT = Number(process.env.PORT || 8080);
 const TTL_MS = 90_000;           // an entry disappears this long after its last announce
@@ -25,6 +26,7 @@ const MAX_COSMETIC = 64;
 const MAX_PER_SERVER = 400;
 const MAX_ENTRIES = 50_000;      // hard ceiling for the whole service
 const RATE_PER_MIN = 20;         // announces per uuid per minute
+const AWARD_GAP_MAX = 90;        // seconds; a longer gap means they were away, so nothing is earned
 
 /** uuid -> {serverHash, cosmetics, seen} */
 const players = new Map();
@@ -99,7 +101,15 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
   if (req.method === 'GET' && url.pathname === '/health') {
-    return send(res, 200, { ok: true, tracked: players.size });
+    return send(res, 200, { ok: true, tracked: players.size, coins: coins.status() });
+  }
+
+  // read a balance without announcing; useful for a website or a bot later
+  if (req.method === 'GET' && url.pathname === '/v1/coins') {
+    const uuid = String(url.searchParams.get('uuid') || '').replace(/-/g, '').toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(uuid)) return send(res, 400, { error: 'bad uuid' });
+    const wallet = await coins.read(uuid);
+    return send(res, 200, { uuid, coins: wallet.coins, playSeconds: wallet.playSeconds });
   }
 
   // ---- announce: "I am this player, on this server, wearing this"
@@ -119,6 +129,14 @@ const server = http.createServer(async (req, res) => {
     if (!uuid) return send(res, 401, { error: 'not verified' });
     if (rateLimited(uuid)) return send(res, 429, { error: 'slow down' });
 
+    // time credited is the gap since this player's last verified announce, capped so a
+    // player who was away does not earn for the time they were gone
+    const prev = players.get(uuid);
+    let credited = 0;
+    if (prev) {
+      const gap = Math.round((now() - prev.seen) / 1000);
+      if (gap > 0 && gap <= AWARD_GAP_MAX) credited = gap;
+    }
     players.set(uuid, { serverHash, cosmetics, seen: now() });
 
     const out = [];
@@ -127,7 +145,9 @@ const server = http.createServer(async (req, res) => {
       out.push({ uuid: id, cosmetics: e.cosmetics });
       if (out.length >= MAX_PER_SERVER) break;
     }
-    return send(res, 200, { ttl: TTL_MS / 1000, players: out });
+
+    const wallet = await coins.award(uuid, credited);
+    return send(res, 200, { ttl: TTL_MS / 1000, players: out, coins: wallet.coins, playSeconds: wallet.playSeconds });
   }
 
   // ---- forget me
@@ -142,4 +162,7 @@ const server = http.createServer(async (req, res) => {
   send(res, 404, { error: 'not found' });
 });
 
-server.listen(PORT, () => console.log('vesper relay listening on ' + PORT));
+coins.init().then(() => {
+  server.listen(PORT, () => console.log('vesper relay listening on ' + PORT
+    + ' (coins: ' + coins.status() + ')'));
+});
