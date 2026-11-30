@@ -19,6 +19,7 @@ const https = require('https');
 const crypto = require('crypto');
 const coins = require('./coins');
 const catalogue = require('./catalogue');
+const VERSION = require('./package.json').version;
 
 const PORT = Number(process.env.PORT || 8080);
 const TTL_MS = 90_000;           // an entry disappears this long after its last announce
@@ -111,7 +112,10 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
   if (req.method === 'GET' && url.pathname === '/health') {
-    return send(res, 200, { ok: true, tracked: players.size, coins: coins.status() });
+    // version is here so a deploy can be confirmed from outside without guessing
+    return send(res, 200, {
+      ok: true, version: VERSION, tracked: players.size, coins: coins.status(),
+    });
   }
 
   // read a balance without announcing; useful for a website or a bot later
