@@ -155,8 +155,13 @@ async function grant(uuid, itemId) {
 }
 
 /**
- * Buys an item. The price and the balance are both read on the server inside one statement,
- * so a client cannot talk its way into something it cannot afford by sending a price.
+ * Buys an item. The price and the balance are both read on the server, inside the same
+ * transaction that moves the coins, so a client cannot talk its way into something it
+ * cannot afford by sending a price.
+ *
+ * Ownership is decided under the wallet's row lock, not before it: two requests for the
+ * same item arriving together must not both pass an "already owned?" check and both get
+ * charged.
  */
 async function buy(uuid, itemId) {
   if (!pool) return { ok: false, reason: 'coins are off' };
@@ -164,24 +169,31 @@ async function buy(uuid, itemId) {
   if (!item) return { ok: false, reason: 'no such item' };
   if (item.price <= 0) return { ok: false, reason: 'already free' };
 
-  const have = await owned(uuid);
-  if (have.includes(itemId)) return { ok: false, reason: 'already owned' };
-
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Everything that decides whether coins move happens after this lock. Checking ownership
+    // before it let two requests for the same item both pass the check and both get charged.
+    await client.query('INSERT INTO wallets (uuid) VALUES ($1) ON CONFLICT DO NOTHING', [uuid]);
     const { rows } = await client.query(
       'SELECT play_seconds, spent FROM wallets WHERE uuid = $1 FOR UPDATE', [uuid]);
     const secs = rows.length ? Number(rows[0].play_seconds) : 0;
     const spent = rows.length ? Number(rows[0].spent) : 0;
     const balance = earnedFrom(secs) - spent;
+
+    // Claiming the row is the ownership test: owned is keyed on (uuid, item_id), so a second
+    // buy of the same item inserts nothing and is refused instead of charged.
+    const claim = await client.query(
+      'INSERT INTO owned (uuid, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [uuid, itemId]);
+    if (claim.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'already owned' };
+    }
     if (balance < item.price) {
       await client.query('ROLLBACK');
       return { ok: false, reason: 'not enough coins', coins: balance, price: item.price };
     }
     await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [uuid, item.price]);
-    await client.query(
-      'INSERT INTO owned (uuid, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [uuid, itemId]);
     await client.query('COMMIT');
     return { ok: true, itemId, coins: balance - item.price };
   } catch (e) {
@@ -194,7 +206,8 @@ async function buy(uuid, itemId) {
 
 /**
  * Buys a bundle. Same rules as a single item: the price and the balance are read on the
- * server inside the transaction. Items you already own are skipped rather than charged twice,
+ * server inside the transaction, under the wallet's row lock. Items you already own are
+ * skipped rather than charged twice,
  * and a bundle that would give you nothing is refused before any coins move.
  */
 async function buyBundle(uuid, bundleId) {
@@ -205,6 +218,11 @@ async function buyBundle(uuid, bundleId) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Lock the wallet before reading what is already owned, for the same reason as buy():
+    // two bundle buys that overlap must not both decide the same items are still missing.
+    await client.query('INSERT INTO wallets (uuid) VALUES ($1) ON CONFLICT DO NOTHING', [uuid]);
+    const walletRow = await client.query(
+      'SELECT play_seconds, spent FROM wallets WHERE uuid = $1 FOR UPDATE', [uuid]);
     const have = new Set((await client.query('SELECT item_id FROM owned WHERE uuid = $1', [uuid]))
       .rows.map(r => r.item_id).concat(cat.FREE));
 
@@ -223,8 +241,7 @@ async function buyBundle(uuid, bundleId) {
       return { ok: false, reason: 'you already own everything in it' };
     }
 
-    const { rows } = await client.query(
-      'SELECT play_seconds, spent FROM wallets WHERE uuid = $1 FOR UPDATE', [uuid]);
+    const rows = walletRow.rows;
     const secs = rows.length ? Number(rows[0].play_seconds) : 0;
     const spent = rows.length ? Number(rows[0].spent) : 0;
     const balance = earnedFrom(secs) - spent;
@@ -233,13 +250,21 @@ async function buyBundle(uuid, bundleId) {
       return { ok: false, reason: 'not enough coins', coins: balance, price: bundle.price };
     }
 
-    await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [uuid, bundle.price]);
+    // Only count what this transaction actually inserted, so an overlapping bundle buy that
+    // already granted an item cannot make us charge for it a second time.
+    const got = [];
     for (const id of give) {
-      await client.query('INSERT INTO owned (uuid, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
-        [uuid, id]);
+      const ins = await client.query(
+        'INSERT INTO owned (uuid, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [uuid, id]);
+      if (ins.rowCount > 0) got.push(id);
     }
+    if (!got.length) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'you already own everything in it' };
+    }
+    await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [uuid, bundle.price]);
     await client.query('COMMIT');
-    return { ok: true, bundleId, got: give, coins: balance - bundle.price };
+    return { ok: true, bundleId, got, coins: balance - bundle.price };
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch (ignored) {}
     return { ok: false, reason: 'failed' };
@@ -257,7 +282,8 @@ function calendarDay(now = new Date()) {
 
 /**
  * Opens today's door. One per player per day, and the gift is chosen and recorded on the
- * server, so re-sending the request cannot roll again.
+ * server, so re-sending the request cannot roll again. The (uuid, day) primary key on
+ * claims is what makes a second claim fail rather than hand out a second gift.
  */
 async function claimDay(uuid) {
   if (!pool) return { ok: false, reason: 'coins are off' };
