@@ -109,6 +109,41 @@ async function verified(body) {
 }
 
 /**
+ * Tidies a server address into something worth showing, or nothing.
+ *
+ * Lowercased, the default port dropped, and anything that is not a plausible hostname
+ * refused outright, so a crafted value cannot put arbitrary text on everyone's screen.
+ */
+function cleanAddress(raw) {
+  if (typeof raw !== 'string') return null;
+  let a = raw.trim().toLowerCase().replace(/:25565$/, '');
+  if (a.length < 3 || a.length > 48) return null;
+  if (!/^[a-z0-9.-]+(:[0-9]{1,5})?$/.test(a)) return null;
+  if (a === 'localhost' || a.startsWith('127.') || a.startsWith('192.168.')) return null;
+  return a;
+}
+
+/**
+ * The servers with the most Vesper players on them right now.
+ *
+ * Counted from the live player map, so it reflects who is actually online rather than who
+ * ever visited. Only players whose client sends an address are counted, which is what makes
+ * the switch in the client meaningful.
+ */
+function busiestServers(limit = 5) {
+  const counts = new Map();
+  const cutoff = now() - TTL_MS;
+  for (const e of players.values()) {
+    if (!e.serverName || e.seen < cutoff) continue;
+    counts.set(e.serverName, (counts.get(e.serverName) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([address, players]) => ({ address, players }));
+}
+
+/**
  * When each player's challenges were last worked out.
  *
  * Check-ins come every few seconds when a server is busy, and settling involves several
@@ -152,6 +187,11 @@ const server = http.createServer(async (req, res) => {
     try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
 
     const { username, serverId, serverHash } = body || {};
+    // The address is optional and is how the busiest-servers list gets a name to show.
+    // A client that has that switch off simply does not send it, and then it contributes
+    // to no name. It is kept in the live player map, which expires, and is never written
+    // to the database: the hash remains the only thing stored.
+    const serverName = cleanAddress(body?.serverName);
     const cosmetics = String(body?.cosmetics ?? '').slice(0, MAX_COSMETIC);
     if (typeof username !== 'string' || typeof serverId !== 'string' || typeof serverHash !== 'string'
         || !/^[0-9a-f]{64}$/.test(serverHash)) {
@@ -171,7 +211,7 @@ const server = http.createServer(async (req, res) => {
       const gap = Math.round((now() - prev.seen) / 1000);
       if (gap > 0 && gap <= AWARD_GAP_MAX) credited = gap;
     }
-    players.set(uuid, { serverHash, cosmetics, seen: now(), name: username });
+    players.set(uuid, { serverHash, cosmetics, seen: now(), name: username, serverName });
 
     const out = [];
     for (const [id, e] of players) {
@@ -205,6 +245,7 @@ const server = http.createServer(async (req, res) => {
       xpForNext: progress.xpForNext,
       challenges: progress.challenges,
       // read last, so anything settling just awarded is in this same reply
+      servers: busiestServers(5),
       notices: await coins.takeNotices(uuid),
     });
   }
@@ -263,6 +304,11 @@ const server = http.createServer(async (req, res) => {
     if (!uuid) return send(res, 401, { error: 'not verified' });
     const result = await coins.spend(uuid, BORROW_PRICE, 'borrow skin');
     return send(res, result.ok ? 200 : 400, result);
+  }
+
+  // ---- the busiest servers right now
+  if (req.method === 'GET' && url.pathname === '/v1/servers') {
+    return send(res, 200, { servers: busiestServers(5) });
   }
 
   // ---- read a player's challenges and level

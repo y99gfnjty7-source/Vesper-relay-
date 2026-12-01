@@ -67,6 +67,34 @@ const ITEMS = [
   { id: 'skin_prestige',  kind: 'skin',     value: 'prestige',   name: 'Prestige',  price: -1 },
   { id: 'pet_sprite',     kind: 'pet',      value: 'sprite',     name: 'Sprite',    price: -1 },
   { id: 'cape_ascendant', kind: 'cape',     value: 'ascendant',  name: 'Ascend',    price: -1 },
+
+  // emotes: two free, so everybody has something to play from the start
+  { id: 'emote_wave',     kind: 'emote',  value: 'wave',     name: 'Wave',    price: 0 },
+  { id: 'emote_sit',      kind: 'emote',  value: 'sit',      name: 'Sit',     price: 0 },
+  { id: 'emote_clap',     kind: 'emote',  value: 'clap',     name: 'Clap',    price: 70 },
+  { id: 'emote_point',    kind: 'emote',  value: 'point',    name: 'Point',   price: 70 },
+  { id: 'emote_bow',      kind: 'emote',  value: 'bow',      name: 'Bow',     price: 110 },
+  { id: 'emote_facepalm', kind: 'emote',  value: 'facepalm', name: 'Palm',    price: 130 },
+  { id: 'emote_cheer',    kind: 'emote',  value: 'cheer',    name: 'Cheer',   price: 160 },
+  { id: 'emote_dance',    kind: 'emote',  value: 'dance',    name: 'Dance',   price: 220 },
+
+  { id: 'mark_heart',  kind: 'mark', value: '\u2665', name: 'Heart', price: 60 },
+  { id: 'mark_spade',  kind: 'mark', value: '\u2660', name: 'Spade', price: 90 },
+  { id: 'mark_note',   kind: 'mark', value: '\u266A', name: 'Note',  price: 110 },
+  { id: 'mark_sun',    kind: 'mark', value: '\u263C', name: 'Sun',   price: 160 },
+  { id: 'mark_omega',  kind: 'mark', value: '\u03A9', name: 'Omega', price: 220 },
+
+  { id: 'col_lime',    kind: 'colour', value: 'A8F052', name: 'Lime',    price: 60 },
+  { id: 'col_coral',   kind: 'colour', value: 'FF8A6A', name: 'Coral',   price: 90 },
+  { id: 'col_violet',  kind: 'colour', value: '8A5CFF', name: 'Violet',  price: 120 },
+  { id: 'col_teal',    kind: 'colour', value: '3FD6C8', name: 'Teal',    price: 150 },
+  { id: 'col_crimson', kind: 'colour', value: 'E0203A', name: 'Crimson', price: 180 },
+
+  { id: 'cape_stripe', kind: 'cape', value: 'stripe', name: 'Stripe', price: 130 },
+  { id: 'cape_void',   kind: 'cape', value: 'void',   name: 'Void',   price: 210 },
+
+  { id: 'par_cloud',   kind: 'particle', value: 'cloud', name: 'Cloud', price: 80 },
+  { id: 'par_glow',    kind: 'particle', value: 'glow',  name: 'Glow',  price: 170 },
 ];
 
 /**
