@@ -56,6 +56,17 @@ const ITEMS = [
   { id: 'par_note',  kind: 'particle', value: 'note',  name: 'Note',  price: 210 },
   { id: 'par_magic', kind: 'particle', value: 'magic', name: 'Magic', price: 240 },
   { id: 'par_petal', kind: 'particle', value: 'petal', name: 'Petal', price: 260 },
+  // Level rewards. A negative price means not for sale: buy() already refuses anything
+  // priced at or below zero, FREE only picks up zero, and GIFTABLE only picks up above it,
+  // so these three rules keep them out of the shop without a special case anywhere.
+  { id: 'mark_bolt',      kind: 'mark',     value: '\u26A1',    name: 'Bolt',      price: -1 },
+  { id: 'col_aurora',     kind: 'colour',   value: '66F0C0',     name: 'Aurora',    price: -1 },
+  { id: 'cape_champion',  kind: 'cape',     value: 'champion',   name: 'Champion',  price: -1 },
+  { id: 'par_aurora',     kind: 'particle', value: 'aurora',     name: 'Aurora',    price: -1 },
+  { id: 'hat_halo',       kind: 'hat',      value: 'halo',       name: 'Halo',      price: -1 },
+  { id: 'skin_prestige',  kind: 'skin',     value: 'prestige',   name: 'Prestige',  price: -1 },
+  { id: 'pet_sprite',     kind: 'pet',      value: 'sprite',     name: 'Sprite',    price: -1 },
+  { id: 'cape_ascendant', kind: 'cape',     value: 'ascendant',  name: 'Ascend',    price: -1 },
 ];
 
 /**

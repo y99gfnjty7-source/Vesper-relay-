@@ -79,6 +79,23 @@ async function init() {
         PRIMARY KEY (uuid, item_id)
       )`);
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS stats (
+        uuid   CHAR(32) NOT NULL,
+        stat   TEXT     NOT NULL,
+        period TEXT     NOT NULL,
+        value  BIGINT   NOT NULL DEFAULT 0,
+        PRIMARY KEY (uuid, stat, period)
+      )`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS done (
+        uuid      CHAR(32)    NOT NULL,
+        challenge TEXT        NOT NULL,
+        period    TEXT        NOT NULL,
+        at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (uuid, challenge, period)
+      )`);
+    await pool.query(`ALTER TABLE wallets ADD COLUMN IF NOT EXISTS xp BIGINT NOT NULL DEFAULT 0`);
+    await pool.query(`
       CREATE TABLE IF NOT EXISTS notices (
         id         BIGSERIAL   PRIMARY KEY,
         uuid       CHAR(32)    NOT NULL,
@@ -126,6 +143,9 @@ async function award(uuid, seconds) {
       [uuid, add]);
     const secs = Number(rows[0].play_seconds);
     const spent = Number(rows[0].spent);
+    // the same seconds the wallet was paid for, so time challenges and coins never disagree
+    if (add > 0) { try { await bump(pool, uuid, 'seconds', add); } catch (e) {} }
+    try { await markActive(pool, uuid); } catch (e) {}
     return { coins: earnedFrom(secs) - spent, playSeconds: secs, spent };
   } catch (e) {
     return { coins: 0, playSeconds: 0, spent: 0 };
@@ -210,6 +230,8 @@ async function buy(uuid, itemId) {
       return { ok: false, reason: 'not enough coins', coins: balance, price: item.price };
     }
     await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [uuid, item.price]);
+    await bump(client, uuid, 'spent', item.price);
+    await bump(client, uuid, 'bought', 1);
     await client.query('COMMIT');
     return { ok: true, itemId, coins: balance - item.price };
   } catch (e) {
@@ -279,6 +301,8 @@ async function buyBundle(uuid, bundleId) {
       return { ok: false, reason: 'you already own everything in it' };
     }
     await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [uuid, bundle.price]);
+    await bump(client, uuid, 'spent', bundle.price);
+    await bump(client, uuid, 'bought', 1);
     await client.query('COMMIT');
     return { ok: true, bundleId, got, coins: balance - bundle.price };
   } catch (e) {
@@ -492,6 +516,7 @@ async function send(fromUuid, toUuid, amount, fromName) {
       ? fromName : 'Someone';
     await client.query('INSERT INTO notices (uuid, text) VALUES ($1, $2)',
       [toUuid, who + ' paid you ' + value + ' coins']);
+    await bump(client, fromUuid, 'gifted', value);
     await client.query('COMMIT');
     return { ok: true, sent: value, coins: balance - value };
   } catch (e) {
@@ -572,3 +597,144 @@ module.exports = {
   spend, secretSanta, santaFound, SECRET_SANTA,
   send, SEND_MIN, SEND_MAX, ownerGrant, ownerGrants, takeNotices,
 };
+
+// ---------------- challenges and levels ----------------
+
+const ch = require('./challenges.js');
+
+/**
+ * Adds to a counter in every period that covers right now.
+ *
+ * One statement for all three, so a crash cannot leave the daily total ahead of the monthly
+ * one. The daily "active" row is set rather than added to, because it answers "was this
+ * player here today", not "how many times did they check in".
+ */
+async function bump(client, uuid, stat, amount, now = new Date()) {
+  const n = Math.floor(Number(amount) || 0);
+  if (n <= 0) return;
+  const k = ch.keysFor(now);
+  await client.query(
+    `INSERT INTO stats (uuid, stat, period, value)
+          VALUES ($1,$2,$3,$5), ($1,$2,$4,$5), ($1,$2,$6,$5)
+     ON CONFLICT (uuid, stat, period) DO UPDATE SET value = stats.value + EXCLUDED.value`,
+    [uuid, stat, k.daily, k.weekly, n, k.monthly]);
+}
+
+/** Marks today as a day this player was around, at most once. */
+async function markActive(client, uuid, now = new Date()) {
+  await client.query(
+    `INSERT INTO stats (uuid, stat, period, value) VALUES ($1,'active',$2,1)
+     ON CONFLICT (uuid, stat, period) DO NOTHING`, [uuid, ch.dayKey(now)]);
+}
+
+/** How far along every challenge is, for one player, right now. */
+async function progress(uuid, now = new Date()) {
+  if (!pool) return { level: 1, xp: 0, challenges: [] };
+  const k = ch.keysFor(now);
+  const span = ch.weekSpan(now);
+  const month = ch.monthKey(now);
+
+  const [vals, doneRows, wallet, dayRows] = await Promise.all([
+    pool.query(`SELECT stat, period, value FROM stats
+                 WHERE uuid = $1 AND period = ANY($2)`,
+      [uuid, [k.daily, k.weekly, k.monthly]]),
+    pool.query(`SELECT challenge FROM done WHERE uuid = $1 AND period = ANY($2)`,
+      [uuid, [k.daily, k.weekly, k.monthly]]),
+    pool.query('SELECT xp FROM wallets WHERE uuid = $1', [uuid]),
+    // "days" is a count of separate active days, not a running total, so it is counted here
+    pool.query(`SELECT
+                  count(*) FILTER (WHERE period BETWEEN $2 AND $3)::int AS week,
+                  count(*) FILTER (WHERE period LIKE $4)::int           AS month
+                FROM stats WHERE uuid = $1 AND stat = 'active'`,
+      [uuid, span.start, span.end, month + '%']),
+  ]);
+
+  const got = new Map();
+  for (const r of vals.rows) got.set(r.stat + '|' + r.period, Number(r.value));
+  const finished = new Set(doneRows.rows.map(r => r.challenge));
+  const days = dayRows.rows[0] || { week: 0, month: 0 };
+  const xp = wallet.rows.length ? Number(wallet.rows[0].xp) : 0;
+
+  const out = ch.CHALLENGES.map(c => {
+    const period = k[c.scope];
+    let have;
+    if (c.stat === 'days') have = c.scope === 'weekly' ? days.week : days.month;
+    else have = got.get(c.stat + '|' + period) || 0;
+    return {
+      id: c.id, scope: c.scope, name: c.name, note: c.note,
+      goal: c.goal, xp: c.xp, unit: c.unit,
+      have: Math.min(have, c.goal),
+      done: finished.has(c.id),
+    };
+  });
+
+  const level = ch.levelFor(xp);
+  return {
+    level, xp,
+    xpThisLevel: xp - ch.xpForLevel(level),
+    xpForNext: ch.xpForLevel(level + 1) - ch.xpForLevel(level),
+    challenges: out,
+  };
+}
+
+/**
+ * Pays out anything newly finished, and anything a new level unlocks.
+ *
+ * Claiming the row in done is what makes the payout once-only: a second pass inserts nothing
+ * and awards nothing, even if two of the player's sessions run this at the same moment.
+ */
+async function settle(uuid, now = new Date()) {
+  if (!pool) return [];
+  const state = await progress(uuid, now);
+  const ready = state.challenges.filter(c => !c.done && c.have >= c.goal);
+  const before = state.level;
+  const notes = [];
+
+  for (const c of ready) {
+    const period = ch.keysFor(now)[c.scope];
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const claim = await client.query(
+        `INSERT INTO done (uuid, challenge, period) VALUES ($1,$2,$3)
+         ON CONFLICT DO NOTHING`, [uuid, c.id, period]);
+      if (claim.rowCount === 0) { await client.query('ROLLBACK'); continue; }
+      await client.query('UPDATE wallets SET xp = xp + $2 WHERE uuid = $1', [uuid, c.xp]);
+      await client.query('COMMIT');
+      notes.push(c.name + ' done, +' + c.xp + ' XP');
+    } catch (e) {
+      try { await client.query('ROLLBACK'); } catch (ignored) {}
+    } finally {
+      client.release();
+    }
+  }
+
+  const after = ch.levelFor((await progress(uuid, now)).xp);
+  for (let lvl = before + 1; lvl <= after; lvl++) notes.push('Level ' + lvl + ' reached');
+
+  // Every reward up to the level reached, not only the ones just crossed. Granting is
+  // idempotent, so this costs nothing when there is nothing owing — and it means a player
+  // who gained levels while this was not running, or whose grant failed once, still ends up
+  // with what their level is worth instead of missing it for good.
+  for (const reward of ch.LEVEL_REWARDS) {
+    if (reward.level > after) continue;
+    const won = await pool.query(
+      `INSERT INTO owned (uuid, item_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
+      [uuid, reward.item]);
+    if (won.rowCount) {
+      const item = cat.BY_ID.get(reward.item);
+      notes.push('Unlocked ' + (item ? item.name : reward.item) + ', level ' + reward.level + ' only');
+    }
+  }
+
+  for (const text of notes) {
+    await pool.query('INSERT INTO notices (uuid, text) VALUES ($1,$2)', [uuid, text]);
+  }
+  return notes;
+}
+
+module.exports.bump = bump;
+module.exports.markActive = markActive;
+module.exports.progress = progress;
+module.exports.settle = settle;
+module.exports.challenges = ch;

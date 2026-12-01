@@ -108,6 +108,23 @@ async function verified(body) {
   return uuid;
 }
 
+/**
+ * When each player's challenges were last worked out.
+ *
+ * Check-ins come every few seconds when a server is busy, and settling involves several
+ * queries, so it is done at most twice a minute per player. Nothing is lost by waiting:
+ * the counters are already recorded, settling only turns them into experience.
+ */
+const settled = new Map();
+const SETTLE_EVERY = 30_000;
+
+function dueToSettle(uuid) {
+  const last = settled.get(uuid) || 0;
+  if (Date.now() - last < SETTLE_EVERY) return false;
+  settled.set(uuid, Date.now());
+  return true;
+}
+
 /** What it costs to wear another player's skin, each time it is switched on. */
 const BORROW_PRICE = 5;
 
@@ -165,6 +182,10 @@ const server = http.createServer(async (req, res) => {
 
     await coins.ownerGrant(uuid, username);
     const wallet = await coins.award(uuid, credited);
+    if (dueToSettle(uuid)) {
+      try { await coins.settle(uuid); } catch (e) { /* never let this break a check-in */ }
+    }
+    const progress = await coins.progress(uuid);
     const day = coins.calendarDay();
     const opened = day ? await coins.claimedDays(uuid) : [];
     return send(res, 200, {
@@ -178,6 +199,12 @@ const server = http.createServer(async (req, res) => {
       doorWaiting: day > 0 && !opened.includes(day),
       santaFound: await coins.santaFound(uuid),
       borrowPrice: BORROW_PRICE,
+      level: progress.level,
+      xp: progress.xp,
+      xpThisLevel: progress.xpThisLevel,
+      xpForNext: progress.xpForNext,
+      challenges: progress.challenges,
+      // read last, so anything settling just awarded is in this same reply
       notices: await coins.takeNotices(uuid),
     });
   }
@@ -236,6 +263,13 @@ const server = http.createServer(async (req, res) => {
     if (!uuid) return send(res, 401, { error: 'not verified' });
     const result = await coins.spend(uuid, BORROW_PRICE, 'borrow skin');
     return send(res, result.ok ? 200 : 400, result);
+  }
+
+  // ---- read a player's challenges and level
+  if (req.method === 'GET' && url.pathname === '/v1/progress') {
+    const uuid = String(url.searchParams.get('uuid') || '').replace(/-/g, '').toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(uuid)) return send(res, 400, { error: 'bad uuid' });
+    return send(res, 200, await coins.progress(uuid));
   }
 
   // ---- give coins to somebody else
