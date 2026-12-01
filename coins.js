@@ -79,6 +79,14 @@ async function init() {
         PRIMARY KEY (uuid, item_id)
       )`);
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS gifts (
+        uuid       CHAR(32)    NOT NULL,
+        gift       TEXT        NOT NULL,
+        coins      BIGINT      NOT NULL DEFAULT 0,
+        claimed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (uuid, gift)
+      )`);
+    await pool.query(`
       CREATE TABLE IF NOT EXISTS claims (
         uuid       CHAR(32)    NOT NULL,
         day        INT         NOT NULL,
@@ -351,7 +359,186 @@ async function claimedDays(uuid) {
 
 const status = () => state;
 
+/**
+ * Takes coins for something that is not an item you keep, such as borrowing a player's skin.
+ *
+ * The balance is read on the server, inside the transaction, under the wallet's row lock, so
+ * two requests arriving together cannot both spend the same coins.
+ */
+async function spend(uuid, amount, what) {
+  if (!pool) return { ok: false, reason: 'coins are off' };
+  const cost = Math.floor(Number(amount) || 0);
+  if (cost <= 0) return { ok: false, reason: 'nothing to pay' };
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('INSERT INTO wallets (uuid) VALUES ($1) ON CONFLICT DO NOTHING', [uuid]);
+    const { rows } = await client.query(
+      'SELECT play_seconds, spent FROM wallets WHERE uuid = $1 FOR UPDATE', [uuid]);
+    const secs = rows.length ? Number(rows[0].play_seconds) : 0;
+    const spent = rows.length ? Number(rows[0].spent) : 0;
+    const balance = earnedFrom(secs) - spent;
+    if (balance < cost) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'not enough coins', coins: balance, price: cost };
+    }
+    await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [uuid, cost]);
+    await client.query('COMMIT');
+    return { ok: true, what: what || 'spend', price: cost, coins: balance - cost };
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (ignored) {}
+    return { ok: false, reason: 'failed' };
+  } finally {
+    client.release();
+  }
+}
+
+/** Coins the Secret Santa hands out, once each. */
+const SECRET_SANTA = 30;
+
+/**
+ * Secret Santa: thirty coins, once per player, ever.
+ *
+ * Claiming the row in gifts is the test, exactly as buying claims a row in owned: a second
+ * request inserts nothing and is refused instead of paying out twice.
+ */
+async function secretSanta(uuid) {
+  if (!pool) return { ok: false, reason: 'coins are off' };
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const claim = await client.query(
+      `INSERT INTO gifts (uuid, gift, coins) VALUES ($1, 'secret_santa', $2)
+       ON CONFLICT DO NOTHING`, [uuid, SECRET_SANTA]);
+    if (claim.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'already found', bonus: 0 };
+    }
+    // the calendar credits coins the same way: spent goes down, so the balance goes up
+    await client.query(`INSERT INTO wallets (uuid, play_seconds, spent)
+                             VALUES ($1, 0, $2)
+                        ON CONFLICT (uuid) DO UPDATE SET spent = wallets.spent - $3`,
+      [uuid, -SECRET_SANTA, SECRET_SANTA]);
+    await client.query('COMMIT');
+    const now = await read(uuid);
+    return { ok: true, bonus: SECRET_SANTA, coins: now.coins };
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (ignored) {}
+    return { ok: false, reason: 'failed' };
+  } finally {
+    client.release();
+  }
+}
+
+/** Whether this player has already found the Secret Santa. */
+async function santaFound(uuid) {
+  if (!pool) return false;
+  try {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM gifts WHERE uuid = $1 AND gift = 'secret_santa'`, [uuid]);
+    return rows.length > 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** Smallest and largest gift, so a slip of the keyboard cannot empty a wallet. */
+const SEND_MIN = 1;
+const SEND_MAX = 5000;
+
+/**
+ * Moves coins from one player to another.
+ *
+ * Both wallets are locked in the same order, lowest uuid first, so two people gifting each
+ * other at the same moment queue up instead of deadlocking. The balance is read inside that
+ * lock, so a wallet cannot be spent twice over.
+ */
+async function send(fromUuid, toUuid, amount) {
+  if (!pool) return { ok: false, reason: 'coins are off' };
+  const value = Math.floor(Number(amount) || 0);
+  if (!Number.isFinite(value) || value < SEND_MIN) return { ok: false, reason: 'too small' };
+  if (value > SEND_MAX) return { ok: false, reason: 'too large', max: SEND_MAX };
+  if (fromUuid === toUuid) return { ok: false, reason: 'that is you' };
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      'INSERT INTO wallets (uuid) VALUES ($1), ($2) ON CONFLICT DO NOTHING', [fromUuid, toUuid]);
+    // locking in uuid order is what stops two people gifting each other from deadlocking
+    const { rows } = await client.query(
+      `SELECT uuid, play_seconds, spent FROM wallets
+        WHERE uuid = ANY($1) ORDER BY uuid FOR UPDATE`, [[fromUuid, toUuid]]);
+    const mine = rows.find(r => r.uuid.trim() === fromUuid);
+    const balance = mine ? earnedFrom(mine.play_seconds) - Number(mine.spent) : 0;
+    if (balance < value) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'not enough coins', coins: balance, price: value };
+    }
+    await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [fromUuid, value]);
+    await client.query('UPDATE wallets SET spent = spent - $2 WHERE uuid = $1', [toUuid, value]);
+    await client.query('COMMIT');
+    return { ok: true, sent: value, coins: balance - value };
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (ignored) {}
+    return { ok: false, reason: 'failed' };
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Coins handed to the people who run Vesper, once each.
+ *
+ * Keyed on the Minecraft name, which the service has already checked with Mojang before this
+ * runs, so nobody can claim it by saying they are somebody else. The grant is then recorded
+ * against the uuid, so it pays once even if a name later changes hands.
+ *
+ * VESPER_OWNER_GRANTS overrides it without a deploy, as "name:amount,name:amount".
+ */
+function ownerGrants() {
+  const raw = (process.env.VESPER_OWNER_GRANTS || '').trim();
+  if (!raw) return { dogers142: 10000, doger142: 10000 };
+  const out = {};
+  for (const pair of raw.split(',')) {
+    const [name, amount] = pair.split(':');
+    const n = Math.floor(Number(amount));
+    if (name && Number.isFinite(n) && n > 0) out[name.trim().toLowerCase()] = n;
+  }
+  return out;
+}
+
+/** Pays an owner their coins the first time they are seen. Silent for everybody else. */
+async function ownerGrant(uuid, username) {
+  if (!pool || typeof username !== 'string') return null;
+  const amount = ownerGrants()[username.toLowerCase()];
+  if (!amount) return null;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const claim = await client.query(
+      `INSERT INTO gifts (uuid, gift, coins) VALUES ($1, 'owner_grant', $2)
+       ON CONFLICT DO NOTHING`, [uuid, amount]);
+    if (claim.rowCount === 0) { await client.query('ROLLBACK'); return null; }
+    await client.query(`INSERT INTO wallets (uuid, play_seconds, spent)
+                             VALUES ($1, 0, $2)
+                        ON CONFLICT (uuid) DO UPDATE SET spent = wallets.spent - $3`,
+      [uuid, -amount, amount]);
+    await client.query('COMMIT');
+    return amount;
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (ignored) {}
+    return null;
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
   init, award, read, status, COINS_PER_HOUR,
   owned, grant, buy, buyBundle, claimDay, claimedDays, calendarDay,
+  spend, secretSanta, santaFound, SECRET_SANTA,
+  send, SEND_MIN, SEND_MAX, ownerGrant, ownerGrants,
 };

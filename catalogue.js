@@ -24,6 +24,29 @@ const ITEMS = [
   { id: 'col_cyan',      kind: 'colour', value: '5BE8F0', name: 'Cyan',      price: 150 },
   { id: 'col_ember',     kind: 'colour', value: 'FF8A3D', name: 'Ember',     price: 200 },
   { id: 'col_frost',     kind: 'colour', value: 'BFE4FF', name: 'Frost',     price: 200 },
+  // skins: the image ships inside the mod, so only the short name ever travels
+  { id: 'skin_vesper',   kind: 'skin',   value: 'vesper',   name: 'Vesper', price: 0 },
+  { id: 'skin_santa',    kind: 'skin',   value: 'santa',    name: 'Santa',  price: 120 },
+  { id: 'skin_elf',      kind: 'skin',   value: 'elf',      name: 'Elf',    price: 120 },
+  { id: 'skin_frost',    kind: 'skin',   value: 'frost',    name: 'Frost',  price: 180 },
+  { id: 'skin_midnight', kind: 'skin',   value: 'midnight', name: 'Night',  price: 180 },
+  { id: 'skin_ember',    kind: 'skin',   value: 'ember',    name: 'Ember',  price: 220 },
+  // capes: vanilla cape geometry, so only the image ships and only its name travels
+  { id: 'cape_vesper',   kind: 'cape',   value: 'vesper',   name: 'Vesper', price: 0 },
+  { id: 'cape_snow',     kind: 'cape',   value: 'snow',     name: 'Snow',   price: 100 },
+  { id: 'cape_candy',    kind: 'cape',   value: 'candy',    name: 'Candy',  price: 140 },
+  { id: 'cape_night',    kind: 'cape',   value: 'night',    name: 'Night',  price: 190 },
+  { id: 'cape_ember',    kind: 'cape',   value: 'ember',    name: 'Ember',  price: 240 },
+  // worn pieces: the shape and its texture both ship in the mod, so only the name travels
+  { id: 'hat_beanie',    kind: 'hat',  value: 'beanie',    name: 'Beanie',     price: 0 },
+  { id: 'hat_santa',     kind: 'hat',  value: 'santa_hat', name: 'Santa',      price: 140 },
+  { id: 'hat_antlers',   kind: 'hat',  value: 'antlers',   name: 'Antlers',    price: 180 },
+  { id: 'hat_crown',     kind: 'hat',  value: 'crown',     name: 'Crown',      price: 260 },
+  { id: 'pack_backpack', kind: 'pack', value: 'backpack',  name: 'Pack',       price: 160 },
+  { id: 'pack_present',  kind: 'pack', value: 'present',   name: 'Present',    price: 200 },
+  { id: 'pet_snowman',   kind: 'pet',  value: 'snowman',   name: 'Snowman',    price: 280 },
+  { id: 'pet_penguin',   kind: 'pet',  value: 'penguin',   name: 'Penguin',    price: 320 },
+  { id: 'pet_kitten',    kind: 'pet',  value: 'kitten',    name: 'Kitten',     price: 360 },
 ];
 
 /**

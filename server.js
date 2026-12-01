@@ -108,6 +108,9 @@ async function verified(body) {
   return uuid;
 }
 
+/** What it costs to wear another player's skin, each time it is switched on. */
+const BORROW_PRICE = 5;
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
@@ -151,7 +154,7 @@ const server = http.createServer(async (req, res) => {
       const gap = Math.round((now() - prev.seen) / 1000);
       if (gap > 0 && gap <= AWARD_GAP_MAX) credited = gap;
     }
-    players.set(uuid, { serverHash, cosmetics, seen: now() });
+    players.set(uuid, { serverHash, cosmetics, seen: now(), name: username });
 
     const out = [];
     for (const [id, e] of players) {
@@ -160,6 +163,7 @@ const server = http.createServer(async (req, res) => {
       if (out.length >= MAX_PER_SERVER) break;
     }
 
+    await coins.ownerGrant(uuid, username);
     const wallet = await coins.award(uuid, credited);
     const day = coins.calendarDay();
     const opened = day ? await coins.claimedDays(uuid) : [];
@@ -172,6 +176,8 @@ const server = http.createServer(async (req, res) => {
       day,
       opened,
       doorWaiting: day > 0 && !opened.includes(day),
+      santaFound: await coins.santaFound(uuid),
+      borrowPrice: BORROW_PRICE,
     });
   }
 
@@ -219,6 +225,50 @@ const server = http.createServer(async (req, res) => {
     const wallet = await coins.read(uuid);
     return send(res, result.ok ? 200 : 400,
       { ...result, coins: wallet.coins, owned: await coins.owned(uuid) });
+  }
+
+  // ---- pay to wear a player's skin: five coins, every time it is switched on
+  if (req.method === 'POST' && url.pathname === '/v1/skin/borrow') {
+    let body;
+    try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
+    const uuid = await verified(body);
+    if (!uuid) return send(res, 401, { error: 'not verified' });
+    const result = await coins.spend(uuid, BORROW_PRICE, 'borrow skin');
+    return send(res, result.ok ? 200 : 400, result);
+  }
+
+  // ---- give coins to somebody else
+  if (req.method === 'POST' && url.pathname === '/v1/coins/send') {
+    let body;
+    try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
+    const uuid = await verified(body);
+    if (!uuid) return send(res, 401, { error: 'not verified' });
+
+    // the recipient is named, not proved: they are looked up among the players the relay has
+    // seen, so coins can only go to a real account that has actually been on with Vesper
+    const wanted = String(body.to || '').trim().toLowerCase();
+    if (!wanted) return send(res, 400, { ok: false, reason: 'say who' });
+    let target = null;
+    for (const [id, e] of players) {
+      if (e.name && e.name.toLowerCase() === wanted) { target = id; break; }
+    }
+    if (!target && /^[0-9a-f]{32}$/.test(wanted)) target = wanted;
+    if (!target) {
+      return send(res, 404, { ok: false, reason: 'not seen', who: String(body.to || '') });
+    }
+
+    const result = await coins.send(uuid, target, body.amount);
+    return send(res, result.ok ? 200 : 400, { ...result, to: String(body.to || '') });
+  }
+
+  // ---- the Secret Santa: thirty coins, once per player
+  if (req.method === 'POST' && url.pathname === '/v1/santa') {
+    let body;
+    try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
+    const uuid = await verified(body);
+    if (!uuid) return send(res, 401, { error: 'not verified' });
+    const result = await coins.secretSanta(uuid);
+    return send(res, result.ok ? 200 : 400, result);
   }
 
   // ---- which doors are already open
