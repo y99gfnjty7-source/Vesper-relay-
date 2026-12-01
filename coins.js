@@ -302,17 +302,18 @@ async function claimDay(uuid) {
 
     const have = new Set((await client.query('SELECT item_id FROM owned WHERE uuid = $1', [uuid]))
       .rows.map(r => r.item_id).concat(cat.FREE));
-    const pool_ = cat.GIFTABLE.filter(id => !have.has(id));
 
+    // Each door has a named gift. If its cosmetic is already yours the door pays its coin
+    // value instead, so no door is ever wasted on something you have.
+    const gift = cat.CALENDAR[day] || { coins: 25, name: 'A handful of coins' };
     let itemId = null;
     let bonus = 0;
-    if (pool_.length) {
-      itemId = pool_[Math.floor(Math.random() * pool_.length)];
+    if (gift.item && !have.has(gift.item)) {
+      itemId = gift.item;
       await client.query('INSERT INTO owned (uuid, item_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
         [uuid, itemId]);
     } else {
-      // nothing left to give, so the door pays out instead
-      bonus = 25;
+      bonus = gift.coins || 25;
       await client.query(`INSERT INTO wallets (uuid, play_seconds, spent)
                                VALUES ($1, 0, $2)
                           ON CONFLICT (uuid) DO UPDATE SET spent = wallets.spent - $3`,
@@ -321,7 +322,14 @@ async function claimDay(uuid) {
     await client.query('INSERT INTO claims (uuid, day, item_id) VALUES ($1, $2, $3)',
       [uuid, day, itemId || ('coins_' + bonus)]);
     await client.query('COMMIT');
-    return { ok: true, day, itemId, bonus };
+    const days = await claimedDays(uuid);
+    return {
+      ok: true, day, itemId, bonus,
+      giftName: gift.name,
+      finale: Boolean(gift.finale),
+      openedCount: days.length,
+      complete: days.length >= 24,
+    };
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch (ignored) {}
     return { ok: false, reason: 'failed' };

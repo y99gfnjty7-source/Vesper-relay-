@@ -170,6 +170,7 @@ const server = http.createServer(async (req, res) => {
       playSeconds: wallet.playSeconds,
       owned: await coins.owned(uuid),
       day,
+      opened,
       doorWaiting: day > 0 && !opened.includes(day),
     });
   }

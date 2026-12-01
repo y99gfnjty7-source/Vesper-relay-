@@ -42,6 +42,40 @@ const BUNDLES = [
     contents: [], note: 'Three you do not own yet, picked at random' },
 ];
 
+
+/**
+ * The December calendar, a named gift for every door rather than a random pick.
+ *
+ * A door whose gift is a cosmetic you already own pays its coin value instead, so a door is
+ * never wasted. Day 24 is the finale.
+ */
+const CALENDAR = {
+  1:  { coins: 25,  name: 'A handful of coins' },
+  2:  { item: 'mark_dot', coins: 30, name: 'The Dot mark' },
+  3:  { coins: 40,  name: 'Three gold coins' },
+  4:  { item: 'col_green', coins: 50, name: 'Green, for the tree' },
+  5:  { coins: 35,  name: 'A small purse' },
+  6:  { item: 'mark_star', coins: 50, name: 'The Star for the top' },
+  7:  { coins: 45,  name: 'A week in, have some more' },
+  8:  { item: 'col_rose', coins: 80, name: 'Rose' },
+  9:  { coins: 50,  name: 'Nine coins and a bit' },
+  10: { item: 'col_gold', coins: 80, name: 'Gold' },
+  11: { coins: 55,  name: 'Almost halfway' },
+  12: { item: 'mark_sparkle', coins: 100, name: 'Sparkle' },
+  13: { coins: 60,  name: 'Halfway there' },
+  14: { item: 'col_white', coins: 120, name: 'Fresh snow' },
+  15: { coins: 70,  name: 'A fat purse' },
+  16: { item: 'mark_floret', coins: 150, name: 'Floret' },
+  17: { coins: 75,  name: 'A week to go' },
+  18: { item: 'col_cyan', coins: 150, name: 'Cyan' },
+  19: { coins: 80,  name: 'Nineteen' },
+  20: { item: 'mark_orb', coins: 150, name: 'Orb' },
+  21: { coins: 90,  name: 'The last stretch' },
+  22: { item: 'col_ember', coins: 200, name: 'Ember' },
+  23: { item: 'col_frost', coins: 200, name: 'Frost, for the eve' },
+  24: { item: 'mark_v', coins: 250, name: 'The Vesper V', finale: true },
+};
+
 const BUNDLE_BY_ID = new Map(BUNDLES.map(b => [b.id, b]));
 
 const BY_ID = new Map(ITEMS.map(i => [i.id, i]));
@@ -52,4 +86,4 @@ const FREE = ITEMS.filter(i => i.price === 0).map(i => i.id);
 /** What a gift or bundle can contain: anything with a price. */
 const GIFTABLE = ITEMS.filter(i => i.price > 0).map(i => i.id);
 
-module.exports = { ITEMS, BY_ID, FREE, GIFTABLE, BUNDLES, BUNDLE_BY_ID };
+module.exports = { ITEMS, BY_ID, FREE, GIFTABLE, BUNDLES, BUNDLE_BY_ID, CALENDAR };
