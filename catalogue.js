@@ -47,6 +47,15 @@ const ITEMS = [
   { id: 'pet_snowman',   kind: 'pet',  value: 'snowman',   name: 'Snowman',    price: 280 },
   { id: 'pet_penguin',   kind: 'pet',  value: 'penguin',   name: 'Penguin',    price: 320 },
   { id: 'pet_kitten',    kind: 'pet',  value: 'kitten',    name: 'Kitten',     price: 360 },
+  // particles: nobody starts with one, so the default is a player with none
+  { id: 'par_snow',  kind: 'particle', value: 'snow',  name: 'Snow',  price: 90 },
+  { id: 'par_spark', kind: 'particle', value: 'spark', name: 'Spark', price: 120 },
+  { id: 'par_flame', kind: 'particle', value: 'flame', name: 'Flame', price: 160 },
+  { id: 'par_soul',  kind: 'particle', value: 'soul',  name: 'Soul',  price: 190 },
+  { id: 'par_heart', kind: 'particle', value: 'heart', name: 'Heart', price: 210 },
+  { id: 'par_note',  kind: 'particle', value: 'note',  name: 'Note',  price: 210 },
+  { id: 'par_magic', kind: 'particle', value: 'magic', name: 'Magic', price: 240 },
+  { id: 'par_petal', kind: 'particle', value: 'petal', name: 'Petal', price: 260 },
 ];
 
 /**

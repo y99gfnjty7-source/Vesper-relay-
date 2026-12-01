@@ -178,6 +178,7 @@ const server = http.createServer(async (req, res) => {
       doorWaiting: day > 0 && !opened.includes(day),
       santaFound: await coins.santaFound(uuid),
       borrowPrice: BORROW_PRICE,
+      notices: await coins.takeNotices(uuid),
     });
   }
 
@@ -257,7 +258,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 404, { ok: false, reason: 'not seen', who: String(body.to || '') });
     }
 
-    const result = await coins.send(uuid, target, body.amount);
+    const result = await coins.send(uuid, target, body.amount, String(body.username || ''));
     return send(res, result.ok ? 200 : 400, { ...result, to: String(body.to || '') });
   }
 

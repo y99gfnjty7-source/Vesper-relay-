@@ -79,6 +79,14 @@ async function init() {
         PRIMARY KEY (uuid, item_id)
       )`);
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS notices (
+        id         BIGSERIAL   PRIMARY KEY,
+        uuid       CHAR(32)    NOT NULL,
+        text       TEXT        NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS notices_uuid ON notices (uuid)`);
+    await pool.query(`
       CREATE TABLE IF NOT EXISTS gifts (
         uuid       CHAR(32)    NOT NULL,
         gift       TEXT        NOT NULL,
@@ -454,7 +462,7 @@ const SEND_MAX = 5000;
  * other at the same moment queue up instead of deadlocking. The balance is read inside that
  * lock, so a wallet cannot be spent twice over.
  */
-async function send(fromUuid, toUuid, amount) {
+async function send(fromUuid, toUuid, amount, fromName) {
   if (!pool) return { ok: false, reason: 'coins are off' };
   const value = Math.floor(Number(amount) || 0);
   if (!Number.isFinite(value) || value < SEND_MIN) return { ok: false, reason: 'too small' };
@@ -478,6 +486,12 @@ async function send(fromUuid, toUuid, amount) {
     }
     await client.query('UPDATE wallets SET spent = spent + $2 WHERE uuid = $1', [fromUuid, value]);
     await client.query('UPDATE wallets SET spent = spent - $2 WHERE uuid = $1', [toUuid, value]);
+    // written inside the same transaction, so a note can never exist for coins that did not
+    // move, and coins never move without one
+    const who = typeof fromName === 'string' && /^[A-Za-z0-9_]{1,16}$/.test(fromName)
+      ? fromName : 'Someone';
+    await client.query('INSERT INTO notices (uuid, text) VALUES ($1, $2)',
+      [toUuid, who + ' paid you ' + value + ' coins']);
     await client.query('COMMIT');
     return { ok: true, sent: value, coins: balance - value };
   } catch (e) {
@@ -536,9 +550,25 @@ async function ownerGrant(uuid, username) {
   }
 }
 
+/** The oldest few notes waiting for a player, removed as they are handed over. */
+async function takeNotices(uuid, limit = 5) {
+  if (!pool) return [];
+  try {
+    // delete...returning is what makes this safe to call from two sessions at once: a row
+    // can only be deleted by one of them, so a note is never shown twice
+    const { rows } = await pool.query(
+      `DELETE FROM notices WHERE id IN (
+         SELECT id FROM notices WHERE uuid = $1 ORDER BY id LIMIT $2
+       ) RETURNING text`, [uuid, limit]);
+    return rows.map(r => r.text);
+  } catch (e) {
+    return [];
+  }
+}
+
 module.exports = {
   init, award, read, status, COINS_PER_HOUR,
   owned, grant, buy, buyBundle, claimDay, claimedDays, calendarDay,
   spend, secretSanta, santaFound, SECRET_SANTA,
-  send, SEND_MIN, SEND_MAX, ownerGrant, ownerGrants,
+  send, SEND_MIN, SEND_MAX, ownerGrant, ownerGrants, takeNotices,
 };
