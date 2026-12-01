@@ -124,18 +124,45 @@ function cleanAddress(raw) {
 }
 
 /**
- * The servers with the most Vesper players on them right now.
+ * How far back the servers list looks.
  *
- * Counted from the live player map, so it reflects who is actually online rather than who
- * ever visited. Only players whose client sends an address are counted, which is what makes
+ * Deliberately longer than TTL_MS. Ninety seconds is the right window for "who is standing
+ * near me", because a roster that keeps ghosts in it is worse than one that is a little
+ * short. It is the wrong window for "which servers are busy": with anything short of a huge
+ * player base, counting only the last ninety seconds leaves the list empty nearly all the
+ * time, which looks broken rather than quiet. Ten minutes is still recent enough to mean
+ * something and is what the client says on screen.
+ */
+const SERVER_WINDOW_MS = 600_000;
+
+/** uuid -> { name, seen }, kept apart from the roster so the two windows do not fight. */
+const recentServers = new Map();
+
+function notePlayerServer(uuid, serverName) {
+  const cutoff = now() - SERVER_WINDOW_MS;
+  for (const [id, e] of recentServers) if (e.seen < cutoff) recentServers.delete(id);
+  if (!serverName) {
+    // they turned the switch off, so stop counting them straight away rather than
+    // leaving them in for another ten minutes
+    recentServers.delete(uuid);
+    return;
+  }
+  recentServers.set(uuid, { name: serverName, seen: now() });
+}
+
+/**
+ * The servers with the most Vesper players seen in the last ten minutes.
+ *
+ * Counted per player rather than per check-in, so somebody announcing every four seconds
+ * counts once. Only players whose client sends an address are counted, which is what makes
  * the switch in the client meaningful.
  */
 function busiestServers(limit = 5) {
   const counts = new Map();
-  const cutoff = now() - TTL_MS;
-  for (const e of players.values()) {
-    if (!e.serverName || e.seen < cutoff) continue;
-    counts.set(e.serverName, (counts.get(e.serverName) || 0) + 1);
+  const cutoff = now() - SERVER_WINDOW_MS;
+  for (const e of recentServers.values()) {
+    if (e.seen < cutoff) continue;
+    counts.set(e.name, (counts.get(e.name) || 0) + 1);
   }
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -212,6 +239,7 @@ const server = http.createServer(async (req, res) => {
       if (gap > 0 && gap <= AWARD_GAP_MAX) credited = gap;
     }
     players.set(uuid, { serverHash, cosmetics, seen: now(), name: username, serverName });
+    notePlayerServer(uuid, serverName);
 
     const out = [];
     for (const [id, e] of players) {
@@ -246,6 +274,7 @@ const server = http.createServer(async (req, res) => {
       challenges: progress.challenges,
       // read last, so anything settling just awarded is in this same reply
       servers: busiestServers(5),
+      serverWindowMinutes: SERVER_WINDOW_MS / 60000,
       notices: await coins.takeNotices(uuid),
     });
   }
@@ -255,7 +284,7 @@ const server = http.createServer(async (req, res) => {
     let body;
     try { body = await readJson(req); } catch { return send(res, 400, { error: 'bad json' }); }
     const uuid = String(body?.uuid ?? '').replace(/-/g, '').toLowerCase();
-    if (/^[0-9a-f]{32}$/.test(uuid)) players.delete(uuid);
+    if (/^[0-9a-f]{32}$/.test(uuid)) { players.delete(uuid); recentServers.delete(uuid); }
     return send(res, 200, { ok: true });
   }
 
@@ -308,7 +337,7 @@ const server = http.createServer(async (req, res) => {
 
   // ---- the busiest servers right now
   if (req.method === 'GET' && url.pathname === '/v1/servers') {
-    return send(res, 200, { servers: busiestServers(5) });
+    return send(res, 200, { servers: busiestServers(5), windowMinutes: SERVER_WINDOW_MS / 60000 });
   }
 
   // ---- read a player's challenges and level
